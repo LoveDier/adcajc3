@@ -1,5 +1,5 @@
 name: Welearn 自动刷课
-run-name: Welearn 自动刷课
+run-name: 刷课-136****1336
 
 on:
   workflow_dispatch:
