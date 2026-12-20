@@ -23,7 +23,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import welearn_common
 from welearn_common import LoginError, WelearnError
-from welearn_study import DEFAULT_STUDY_SECONDS, MAX_PARALLEL_WORKERS
+from welearn_study import (
+    DEFAULT_STUDY_HOURS,
+    DEFAULT_STUDY_SECONDS,
+    MAX_PARALLEL_WORKERS,
+    MAX_STUDY_SECONDS,
+    MAX_TOTAL_SECONDS,
+    describe_duration,
+)
 from welearn_time import TimeTask
 from version import __version__
 
@@ -33,6 +40,8 @@ ENV_COURSE = "WELEARN_COURSE"
 ENV_WORK = "WELEARN_WORK"
 ENV_ACCURACY = "WELEARN_ACCURACY"
 ENV_WORKERS = "WELEARN_WORKERS"
+ENV_DURATION = "WELEARN_DURATION"
+ENV_TOTAL = "WELEARN_TOTAL"
 
 WORK_UNIT = "unit"      # 刷目录里的单元与小节
 WORK_TASK = "task"      # 刷课程「任务」页签里的练习
@@ -46,7 +55,7 @@ _WORK_ALIASES: Dict[str, str] = {
     "任务": WORK_TASK, "做任务": WORK_TASK, "刷任务": WORK_TASK,
 }
 
-MAX_STUDY_SECONDS = 1800      # 与 Web 端一致:单节学习时长上限 30 分钟
+MAX_STUDY_HOURS = MAX_STUDY_SECONDS // 3600   # 单节学习时长上限(小时),与内核一致
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_STOPPED = 130            # 约定俗成:被 Ctrl+C / SIGTERM 打断
@@ -149,16 +158,35 @@ def _parse_optional_numeric(value: Any) -> Union[int, Tuple[int, int], None]:
     return welearn_common.parse_numeric_param(text) if text else None
 
 
+def _parse_optional_duration(value: Any) -> Union[int, Tuple[int, int], None]:
+    """时长输入以小时为单位('0.5' / '0.5,1'),内部换算成秒。"""
+    text = str(value if value is not None else "").strip()
+    return welearn_common.parse_duration_param(text) if text else None
+
+
 def _validate_duration(value):
     if value is None:
         return None
     if isinstance(value, tuple):
         lo, hi = value
         if not (1 <= lo <= hi <= MAX_STUDY_SECONDS):
-            raise ValueError(f"时长区间应在 1~{MAX_STUDY_SECONDS} 秒且下限不大于上限")
+            raise ValueError(
+                f"时长区间应在 1 秒~{MAX_STUDY_HOURS} 小时且下限不大于上限")
         return value
     if not (1 <= value <= MAX_STUDY_SECONDS):
-        raise ValueError(f"学习时长应在 1~{MAX_STUDY_SECONDS} 秒之间")
+        raise ValueError(f"学习时长应在 1 秒~{MAX_STUDY_HOURS} 小时之间")
+    return value
+
+
+def _validate_total(value):
+    """总时长只接受单个值(小时换算后的秒数),不支持区间。"""
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        raise ValueError("总时长只接受单个数字,不支持区间(总额分配是另外一个参数)")
+    if not (1 <= value <= MAX_TOTAL_SECONDS):
+        raise ValueError(
+            f"总时长应在 1 秒~{MAX_TOTAL_SECONDS // 3600} 小时之间")
     return value
 
 
@@ -293,7 +321,8 @@ def _restore_signal_handlers(previous: Dict[int, Any]) -> None:
 
 # ------------------------------------------------------------------ 主流程
 def _run_task_mode(task, args, duration, accuracy, workers,
-                   stop_event: threading.Event) -> int:
+                   stop_event: threading.Event,
+                   total=None) -> int:
     try:
         raw_tasks = task.fetch_tasks()
     except (LoginError, WelearnError) as error:
@@ -331,7 +360,7 @@ def _run_task_mode(task, args, duration, accuracy, workers,
             result = task.run_task(
                 item["taskid"],
                 duration if duration is not None else DEFAULT_STUDY_SECONDS,
-                accuracy, None, parallel_workers=workers)
+                accuracy, None, parallel_workers=workers, total=total)
         except (LoginError, WelearnError) as error:
             _log(f"[!] 任务 {item['taskid']} 跳过:{error}")
             continue
@@ -346,19 +375,23 @@ def _run_task_mode(task, args, duration, accuracy, workers,
 
 
 def _run_unit_mode(task, args, units, sections, duration, accuracy, workers,
-                   stop_event: threading.Event) -> int:
+                   stop_event: threading.Event,
+                   total=None) -> int:
     desc = "全部单元" if units == 0 else "单元 " + ",".join(str(u) for u in units)
     if sections:
         desc += " 小节 " + ";".join(
             f"{u}:" + ",".join(str(s) for s in secs) for u, secs in sorted(sections.items()))
     _log("[*] 开始:{} 时长={} 正确率={} 并发={}".format(
         desc,
-        duration if duration is not None else "20,40",
+        (f"总 {describe_duration(total)},按单元与条数随机分" if total is not None
+         else describe_duration(duration) if duration is not None
+         else "默认 20~40 秒"),
         accuracy if accuracy is not None else "保留原值",
         workers))
     try:
         result = task.run(units, duration, sections,
-                          accuracy=accuracy, parallel_workers=workers)
+                          accuracy=accuracy, parallel_workers=workers,
+                          total=total)
     except (LoginError, WelearnError) as error:
         _log(f"[!] 任务中断:{error}")
         return EXIT_STOPPED if stop_event.is_set() else EXIT_FAIL
@@ -371,7 +404,8 @@ def _run_unit_mode(task, args, units, sections, duration, accuracy, workers,
 def _execute(args, work: str, units: Union[int, List[int]],
              sections: Optional[Dict[int, List[int]]],
              duration, accuracy, workers: int,
-             task_factory: Callable[..., TimeTask] = TimeTask) -> int:
+             task_factory: Callable[..., TimeTask] = TimeTask,
+             total=None) -> int:
     stop_event = threading.Event()
     previous_handlers = _install_signal_handlers(stop_event)
     started = time.time()
@@ -451,10 +485,11 @@ def _execute(args, work: str, units: Union[int, List[int]],
             return EXIT_OK
 
         if work == WORK_TASK:
-            code = _run_task_mode(task, args, duration, accuracy, workers, stop_event)
+            code = _run_task_mode(task, args, duration, accuracy, workers,
+                                  stop_event, total=total)
         else:
             code = _run_unit_mode(task, args, units, sections, duration, accuracy,
-                                  workers, stop_event)
+                                  workers, stop_event, total=total)
         _log(f"[=] 总用时 {_elapsed(started)}")
         return code
     finally:
@@ -469,12 +504,14 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "示例:\n"
             "  python main.py -u 13800000000 -p 密码 -l 1 -w unit\n"
-            "  python main.py -u 13800000000 -p 密码 -l 1 -w unit -n 1,2 -s 2:1,3 -d 30 -a 100\n"
+            "  python main.py -u 13800000000 -p 密码 -l 1 -w unit -n 1,2 -s 2:1,3 -d 0.5 -a 100\n"
+            "  python main.py -u 13800000000 -p 密码 -l 1 -w unit --total 4 -a 100  # 4 小时均分\n"
             "  python main.py -u 13800000000 -p 密码 -l 课程cid -w task -t 12345\n"
             "  python main.py -u 13800000000 -p 密码 -l 1 -w unit --list   # 只列清单\n"
             "\n凭据与常用开关也可走环境变量:"
             + ENV_USER + " / " + ENV_PASSWORD + " / " + ENV_COURSE
-            + " / " + ENV_WORK + " / " + ENV_ACCURACY + " / " + ENV_WORKERS +
+            + " / " + ENV_WORK + " / " + ENV_ACCURACY + " / " + ENV_WORKERS
+            + " / " + ENV_DURATION + " / " + ENV_TOTAL +
             "\n不带任何参数运行则进入原来的交互式菜单。"),
     )
     parser.add_argument("-u", "--user", default=os.environ.get(ENV_USER),
@@ -493,8 +530,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="unit 模式:只刷部分小节,如 -s 2:1,3 -s 3:1;单个单元时可写 -s 1,2")
     parser.add_argument("-t", "--task", action="append", metavar="任务id",
                         help="task 模式:指定任务id(可重复或逗号分隔);省略=该课程全部任务")
-    parser.add_argument("-d", "--duration", default="20,40", metavar="时长",
-                        help="每节学习秒数:30 或 20,40(默认 20,40)")
+    parser.add_argument("-d", "--duration", default=None, metavar="时长",
+                        help="每节学习时长(单位:小时):0.5 或 0.5,1;也可写 30m / 90s"
+                             f"(默认 {DEFAULT_STUDY_HOURS},或环境变量 {ENV_DURATION})")
+    parser.add_argument("-T", "--total", default=os.environ.get(ENV_TOTAL, ""),
+                        metavar="总时长",
+                        help="整批总学习时长(单位:小时),按单元与条数随机分配;"
+                             f"与 -d 只能填一个(或环境变量 {ENV_TOTAL})")
     parser.add_argument("-a", "--accuracy", default=os.environ.get(ENV_ACCURACY, ""),
                         metavar="正确率",
                         help="提交正确率:100 或 70,100;留空=只刷时长并保留原正确率"
@@ -525,7 +567,12 @@ def main(argv: Optional[Sequence[str]] = None,
         work = normalize_work(args.work)
         units = parse_unit_spec(args.unit)
         sections = parse_section_spec(args.section, units)
-        duration = _validate_duration(_parse_optional_numeric(args.duration))
+        duration = _validate_duration(_parse_optional_duration(
+            args.duration if args.duration is not None
+            else os.environ.get(ENV_DURATION) or str(DEFAULT_STUDY_HOURS)))
+        total = _validate_total(_parse_optional_duration(args.total))
+        if total is not None and args.duration is not None:
+            raise ValueError("总时长 --total 与单条时长 -d 只能填一个")
         accuracy = _validate_accuracy(_parse_optional_numeric(args.accuracy))
         workers = int(args.workers)
         if not 1 <= workers <= MAX_PARALLEL_WORKERS:
@@ -535,7 +582,7 @@ def main(argv: Optional[Sequence[str]] = None,
 
     try:
         return _execute(args, work, units, sections, duration, accuracy, workers,
-                        task_factory=task_factory)
+                        task_factory=task_factory, total=total)
     except KeyboardInterrupt:
         _log("\n[!] 已中断")
         return EXIT_STOPPED

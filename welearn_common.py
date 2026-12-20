@@ -3,7 +3,7 @@ import base64
 import re
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import tls_client
 
@@ -56,6 +56,83 @@ def parse_numeric_param(text: str) -> Union[int, Tuple[int, int]]:
             raise ValueError(f"格式异常: {text!r}(下限大于上限)")
         return lo, hi
     return int(text)
+
+
+# ---------------------------------------------------------------- 学习时长(小时)
+# 界面与命令行的时长输入单位统一是「小时」,内部一律换算成秒再提交。
+# 不带单位时按小时理解:'0.5' = 半小时;想精确到分/秒时写 '30m' / '90s'。
+DURATION_UNIT_SECONDS: Dict[str, int] = {
+    "": 3600, "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+}
+
+_DURATION_TOKEN_RE = re.compile(r"^(\d+(?:\.\d+)?)([a-z]*)$")
+
+
+def _duration_seconds(text: str) -> int:
+    """单个时长(可带单位)换成秒;默认单位是小时。"""
+    raw = str(text or "").strip().lower().replace("个", "").replace(" ", "")
+    # 中文单位先折成缩写,后面只处理「数字+单位」一种形态
+    raw = (raw.replace("半小时", "0.5h")
+              .replace("小时", "h").replace("钟头", "h")
+              .replace("分钟", "m").replace("分", "m")
+              .replace("秒钟", "s").replace("秒", "s")
+              .replace("时", "h"))
+    match = _DURATION_TOKEN_RE.match(raw)
+    if not match:
+        raise ValueError(f"时长格式错误: {text!r}(示例 0.5 / 0.5,1 / 30m / 90s)")
+    unit = match.group(2)
+    if unit not in DURATION_UNIT_SECONDS:
+        raise ValueError(f"不认识的时长单位 {unit!r}(可用 小时 / 分 / 秒)")
+    seconds = int(round(float(match.group(1)) * DURATION_UNIT_SECONDS[unit]))
+    if seconds < 1:
+        raise ValueError(f"时长太短: {text!r}(至少 1 秒)")
+    return seconds
+
+
+def parse_duration_param(text: Any) -> Union[int, Tuple[int, int]]:
+    """解析学习时长,返回秒数:'0.5' -> 1800,'0.5,1' -> (1800, 3600)。
+
+    默认单位是小时;单个值固定时长,逗号/波浪号分隔的区间为随机时长。
+    """
+    raw = str(text if text is not None else "").strip()
+    if not raw:
+        raise ValueError("时长不能为空(0.5 表示每节学半小时)")
+    parts = [part for part in re.split(r"[,，~～]", raw) if part.strip()]
+    if len(parts) == 1:
+        return _duration_seconds(parts[0])
+    if len(parts) == 2:
+        lo, hi = _duration_seconds(parts[0]), _duration_seconds(parts[1])
+        if lo > hi:
+            raise ValueError(f"时长格式错误: {raw!r}(下限大于上限)")
+        return lo, hi
+    raise ValueError(f"时长格式错误: {raw!r}(区间格式为 最小值,最大值)")
+
+
+def format_duration(seconds: Any) -> str:
+    """秒数转成人话:1800 -> '30分',5400 -> '1小时30分'。"""
+    total = int(max(0, int(seconds or 0)))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours and minutes:
+        return f"{hours}小时{minutes}分"
+    if hours:
+        return f"{hours}小时"
+    if minutes and secs:
+        return f"{minutes}分{secs}秒"
+    if minutes:
+        return f"{minutes}分"
+    return f"{secs}秒"
+
+
+def describe_duration(span: Any) -> str:
+    """把 int / (lo,hi) / None 的时长参数写成一行说明,给日志和界面摘要用。"""
+    if span is None:
+        return "保留原值"
+    if isinstance(span, tuple) and len(span) == 2:
+        return f"{format_duration(span[0])}~{format_duration(span[1])}"
+    return format_duration(span)
 
 
 def _noop(msg):

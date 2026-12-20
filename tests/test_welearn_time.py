@@ -2,6 +2,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from tests.fakes import FakeResponse, FakeSession
 import welearn_study
 import welearn_time
@@ -216,6 +218,180 @@ class TestRun:
         assert elapsed < 10
         assert task.stop_event.is_set()
         assert isinstance(result["total"], int)
+
+
+class TestDurationRounds:
+    """单节时长超过 30 分钟时按段提交:每段都先学满、再提交一次累计时间。"""
+
+    def test_plan_rounds_splits_over_limit(self):
+        plan = welearn_study.StudyTask.plan_rounds
+        assert plan(1800) == [1800]
+        assert plan(3600) == [1800, 1800]
+        assert plan(3601) == [1800, 1800, 1]
+        assert plan(0) == [0]
+
+    def test_hour_long_section_submitted_in_rounds(self, monkeypatch):
+        monkeypatch.setattr(welearn_study, "SUBMIT_ROUND_SECONDS", 3)
+        monkeypatch.setattr(welearn_study.StudyTask, "_wait",
+                            lambda self, seconds: True)
+
+        fake = FakeSession()
+
+        def sco_response(url, data):
+            action = data["action"]
+            if action == "getscoinfo_v7":
+                return FakeResponse(json_data={"comment": json.dumps({
+                    "cmi": {"session_time": "00:00:00", "total_time": "00:00:00"}
+                })})
+            if action == "keepsco_with_getticket_with_updatecmitime":
+                return FakeResponse(json_data={"ret": 0, "seconds": 0})
+            return FakeResponse(text='{"ret":0}')
+
+        fake.routes["https://welearn.sflep.com/Ajax/SCO.aspx"] = sco_response
+        task = make_task(fake, [
+            {"id": 1, "location": "A", "learntime": 0,
+             "isvisible": "true", "iscomplete": "未完成"},
+        ])
+        result = task.run(1, 4, accuracy=88)
+
+        assert result["succeed"] == 1
+        saves = [r[2] for r in fake.requests
+                 if r[2] and r[2].get("action") == "savescoinfo160928"]
+        assert len(saves) == 2, saves          # 4 秒被拆成 3 + 1 两段
+        totals = []
+        for request in fake.requests:
+            if not request[2] or request[2].get("action") != "setscoinfo":
+                continue
+            cmi = json.loads(request[2]["data"].split("[INTERACTIONINFO]")[0])["cmi"]
+            totals.append((cmi["session_time"], cmi["total_time"]))
+        assert totals == [("00:00:03", "00:00:03"), ("00:00:01", "00:00:04")]
+
+
+class TestTotalDistribution:
+    """总时长模式:先拿到实际条数,再按条数把总时长均分下去。"""
+
+    def test_shares_sum_to_total(self):
+        shares = welearn_study.StudyTask.distribute_total(3600, 7)
+        assert len(shares) == 7
+        assert sum(shares) == 3600          # 取整丢的秒数被补回,和恒等于总时长
+
+    def test_shares_vary_within_jitter_band(self):
+        total, count = 4 * 3600, 20
+        average = total / count
+        shares = welearn_study.StudyTask.distribute_total(total, count)
+        span = welearn_study.TOTAL_JITTER
+        # 每条落在均价 ±span 之间,且整体不是"一模一样"
+        assert all(average * (1 - span) - 1 <= s <= average * (1 + span) + 1
+                   for s in shares)
+        assert len(set(shares)) > 1
+        assert sum(shares) == total
+
+    def test_repeated_calls_are_not_identical(self):
+        plans = {tuple(welearn_study.StudyTask.distribute_total(4 * 3600, 6))
+                 for _ in range(5)}
+        assert len(plans) > 1               # 每次分配都重新随机,避免整齐的固定分布
+
+    def test_jitter_zero_falls_back_to_even_split(self):
+        shares = welearn_study.StudyTask.distribute_total(3600, 7, jitter=0)
+        assert sum(shares) == 3600
+        assert max(shares) - min(shares) <= 2   # 只剩整数秒的余数差
+
+    def test_near_cap_narrows_jitter_instead_of_overflowing(self):
+        shares = welearn_study.StudyTask.distribute_total(
+            welearn_study.MAX_STUDY_SECONDS, 1)
+        assert shares == [welearn_study.MAX_STUDY_SECONDS]
+
+    def test_tiny_average_never_yields_zero(self):
+        shares = welearn_study.StudyTask.distribute_total(6, 6)
+        assert shares == [1] * 6
+
+    def test_zero_count_returns_empty(self):
+        assert welearn_study.StudyTask.distribute_total(100, 0) == []
+
+    def test_rejects_total_shorter_than_count(self):
+        with pytest.raises(ValueError, match="总时长太短"):
+            welearn_study.StudyTask.distribute_total(3, 5)
+
+    def test_rejects_per_section_over_cap(self):
+        with pytest.raises(ValueError, match="超过单节上限"):
+            welearn_study.StudyTask.distribute_total(9 * 3600, 1)
+
+    def test_run_distributes_total_over_pending_items(self):
+        fake = FakeSession()
+        task = make_task(fake, [
+            {"id": i, "location": f"L{i}", "learntime": 0,
+             "isvisible": "true", "iscomplete": "未完成"}
+            for i in (1, 2, 3)
+        ])
+        captured = []
+
+        def fake_submit(course, duration, accuracy, headers):
+            captured.append(duration)
+            return {"crate": "", "duration": duration,
+                    "setsco_ok": None, "savesco_ok": True}
+
+        task._submit_section = fake_submit
+        result = task.run(1, None, total=300)
+
+        assert len(captured) == 3
+        assert sum(captured) == 300          # 三条合计恰好等于总时长
+        assert result["succeed"] == 3
+
+
+class TestGroupedTotalDistribution:
+    """两级分配:先单元之间随机,再单元内部随机。"""
+
+    def test_sums_to_total_and_keeps_order(self):
+        sizes = [3, 5, 2, 4]
+        shares = welearn_study.StudyTask.distribute_total_grouped(
+            4 * 3600, sizes)
+        assert len(shares) == sum(sizes)
+        assert sum(shares) == 4 * 3600
+
+    def test_each_unit_gets_at_least_one_second_per_item(self):
+        sizes = [2, 3]
+        shares = welearn_study.StudyTask.distribute_total_grouped(5, sizes)
+        assert shares == [1] * 5
+
+    def test_unit_totals_are_not_all_equal(self):
+        sizes = [4, 4, 4, 4]
+        plans = set()
+        for _ in range(5):
+            shares = welearn_study.StudyTask.distribute_total_grouped(
+                4 * 3600, sizes)
+            totals = tuple(sum(shares[i:i + 4]) for i in range(0, 16, 4))
+            assert sum(totals) == 4 * 3600
+            plans.add(totals)
+        assert len(plans) > 1              # 单元与单元之间有差异
+
+    def test_single_group_matches_flat_distribution(self):
+        grouped = welearn_study.StudyTask.distribute_total_grouped(1800, [6])
+        assert len(grouped) == 6
+        assert sum(grouped) == 1800
+        assert len(set(grouped)) > 1
+
+    def test_empty_groups_returns_empty(self):
+        assert welearn_study.StudyTask.distribute_total_grouped(100, []) == []
+
+    def test_run_groups_by_unit(self):
+        fake = FakeSession()
+        task = make_task(fake, [
+            {"id": i, "location": f"U > {i}", "learntime": 0,
+             "isvisible": "true", "iscomplete": "未完成"} for i in (1, 2, 3)])
+        task.units = [{"unitname": f"U{i}", "name": f"Unit {i}"} for i in (1, 2)]
+        captured = []
+
+        def fake_submit(course, duration, accuracy, headers):
+            captured.append(duration)
+            return {"crate": "", "duration": duration,
+                    "setsco_ok": None, "savesco_ok": True}
+
+        task._submit_section = fake_submit
+        result = task.run([1, 2], None, total=600)
+
+        assert len(captured) == 6
+        assert sum(captured) == 600
+        assert result["succeed"] == 6
 
 
 class TestSectionFilter:

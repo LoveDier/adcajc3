@@ -42,14 +42,15 @@ class FakeTask:
                 {"location": "U1 > B", "iscomplete": "未完成", "isvisible": "false"}]
 
     def run(self, units, param, sections=None, accuracy=None,
-            parallel_workers=1):
+            parallel_workers=1, total=None):
         self.last_run_args = (units, param, sections)
         self.last_accuracy = accuracy
         self.last_parallel_workers = parallel_workers
+        self.last_total = total
         time.sleep(0.2)   # 让"任务运行中"状态可被观测,避免与断言竞态
         self.on_log(
             f"fake run units={units} param={param} sections={sections} "
-            f"accuracy={accuracy}"
+            f"accuracy={accuracy} total={total}"
         )
         return {"way1_succeed": 1, "way1_failed": 0,
                 "way2_succeed": 1, "way2_failed": 0}
@@ -313,14 +314,14 @@ class TestCombinedStart:
 
         j = c.post(
             "/api/start",
-            json={"units": [1], "duration": "30", "accuracy": "88",
+            json={"units": [1], "duration": "0.5", "accuracy": "88",
                   "parallel_workers": 3},
         ).get_json()
 
         assert j["ok"] is True
         state.worker.join(timeout=5)
         task = FakeTask.instances[-1]
-        assert task.last_run_args == ([1], 30, None)
+        assert task.last_run_args == ([1], 1800, None)
         assert task.last_accuracy == 88
         assert task.last_parallel_workers == 3
 
@@ -345,6 +346,47 @@ class TestCombinedStart:
         assert task.last_run_args == ([1], None, None)
         assert task.last_accuracy == (70, 100)
         assert task.last_parallel_workers == 1
+
+
+class TestTotalStart:
+    """总量模式:只传总时长,每条时长由内核按实际条数均分。"""
+
+    def test_total_is_passed_and_duration_left_empty(self, client, monkeypatch):
+        monkeypatch.setattr(welearn_time, "TimeTask", FakeTask)
+        c, state = client
+        c.post("/api/login",
+               json={"username": "u", "password": "p", "mode": "combined"})
+        c.post("/api/units", json={"cid": 11})
+
+        j = c.post("/api/start",
+                   json={"units": [1], "total": "4", "duration": "",
+                         "accuracy": "88"}).get_json()
+
+        assert j["ok"] is True
+        state.worker.join(timeout=5)
+        task = FakeTask.instances[-1]
+        assert task.last_total == 4 * 3600
+        assert task.last_run_args == ([1], None, None)
+
+    def test_total_over_cap_rejected(self, client, monkeypatch):
+        monkeypatch.setattr(welearn_time, "TimeTask", FakeTask)
+        c, _ = client
+        c.post("/api/login",
+               json={"username": "u", "password": "p", "mode": "combined"})
+        c.post("/api/units", json={"cid": 11})
+        r = c.post("/api/start", json={"units": [1], "total": "100"})
+        assert r.status_code == 400
+        assert "小时" in r.get_json()["error"]
+
+    def test_total_and_duration_conflict_rejected(self, client, monkeypatch):
+        monkeypatch.setattr(welearn_time, "TimeTask", FakeTask)
+        c, _ = client
+        c.post("/api/login",
+               json={"username": "u", "password": "p", "mode": "combined"})
+        c.post("/api/units", json={"cid": 11})
+        r = c.post("/api/start", json={"units": [1], "duration": "1",
+                                       "total": "4"})
+        assert r.status_code == 400
 
 
 class TestRefreshAfterTaskEnd:

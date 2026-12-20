@@ -58,6 +58,40 @@ class TestParseNumericParam:
             parse_numeric_param("30,10")
 
 
+class TestParseDurationParam:
+    """时长输入以小时为单位,内部换算成秒;分/秒可用后缀精确指定。"""
+
+    def test_bare_number_means_hours(self):
+        assert welearn_common.parse_duration_param("0.5") == 1800
+        assert welearn_common.parse_duration_param("1") == 3600
+        assert welearn_common.parse_duration_param("1.5") == 5400
+
+    def test_units_are_honored(self):
+        assert welearn_common.parse_duration_param("30m") == 1800
+        assert welearn_common.parse_duration_param("90s") == 90
+        assert welearn_common.parse_duration_param("2h") == 7200
+        assert welearn_common.parse_duration_param("半小时") == 1800
+        assert welearn_common.parse_duration_param("40分钟") == 2400
+
+    def test_range_accepts_comma_and_tilde(self):
+        assert welearn_common.parse_duration_param("0.5,1") == (1800, 3600)
+        assert welearn_common.parse_duration_param("0.5~1") == (1800, 3600)
+        assert welearn_common.parse_duration_param("30m,1h") == (1800, 3600)
+
+    def test_rejects_empty_and_garbage(self):
+        for bad in ("", "abc", "0", "-1", "1,0.5", "1,2,3", "1x"):
+            with pytest.raises(ValueError):
+                welearn_common.parse_duration_param(bad)
+
+    def test_format_and_describe(self):
+        assert welearn_common.format_duration(1800) == "30分"
+        assert welearn_common.format_duration(5400) == "1小时30分"
+        assert welearn_common.format_duration(90) == "1分30秒"
+        assert welearn_common.format_duration(3600) == "1小时"
+        assert welearn_common.describe_duration((1800, 3600)) == "30分~1小时"
+        assert welearn_common.describe_duration(None) == "保留原值"
+
+
 class TestFetchSections:
     def test_builds_url_and_parses_info(self):
         from tests.fakes import FakeResponse, FakeSession

@@ -19,7 +19,12 @@ import welearn_common
 import welearn_time
 from version import __version__
 from welearn_common import LoginError, WelearnError
-from welearn_study import MAX_PARALLEL_WORKERS
+from welearn_study import (
+    MAX_PARALLEL_WORKERS,
+    MAX_STUDY_SECONDS,
+    MAX_TOTAL_SECONDS,
+    describe_duration,
+)
 
 BANNER = f"""**********  Created By Avenshy & SSmJaE  **********
                     Web界面Version:{__version__}
@@ -128,12 +133,30 @@ def _parse_optional_numeric(value):
     return welearn_common.parse_numeric_param(text) if text else None
 
 
-MAX_STUDY_SECONDS = 1800      # 单节学习时长上限(30 分钟):再长基本是参数填错
+MAX_STUDY_HOURS = MAX_STUDY_SECONDS // 3600   # 单节学习时长上限(小时),与内核一致
+MAX_TOTAL_HOURS = MAX_TOTAL_SECONDS // 3600   # 整批总时长上限(小时)
 MAX_ACCURACY_SPAN = 100       # 正确率区间最大跨度,防止把 0,100 这种无意义区间当配置
 
 
+def _parse_optional_duration(value):
+    """时长输入以小时为单位('0.5' / '0.5,1'),这里换算成秒。"""
+    text = str(value if value is not None else "").strip()
+    return welearn_common.parse_duration_param(text) if text else None
+
+
+def _validate_total(value):
+    """总时长:单个小时数,不支持区间;分配交给内核按单元和实际条数随机算。"""
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        raise ValueError("总时长只接受单个数字,不支持区间")
+    if not (1 <= value <= MAX_TOTAL_SECONDS):
+        raise ValueError(f"总时长应在 1 秒~{MAX_TOTAL_HOURS} 小时之间")
+    return value
+
+
 def _validate_duration(value):
-    """校验学习时长:正整数或 (min,max) 区间,且落在 1~MAX_STUDY_SECONDS。
+    """校验学习时长:正整数或 (min,max) 区间,且落在 1 秒~MAX_STUDY_HOURS 小时。
 
     平台侧对时长没有校验,脏参数(负数/超长)会一路提交进去,
     所以必须在入口挡住。
@@ -143,10 +166,11 @@ def _validate_duration(value):
     if isinstance(value, tuple):
         lo, hi = value
         if not (1 <= lo <= hi <= MAX_STUDY_SECONDS):
-            raise ValueError(f"时长区间应在 1~{MAX_STUDY_SECONDS} 秒且下限不大于上限")
+            raise ValueError(
+                f"时长区间应在 1 秒~{MAX_STUDY_HOURS} 小时且下限不大于上限")
         return value
     if not (1 <= value <= MAX_STUDY_SECONDS):
-        raise ValueError(f"学习时长应在 1~{MAX_STUDY_SECONDS} 秒之间")
+        raise ValueError(f"学习时长应在 1 秒~{MAX_STUDY_HOURS} 小时之间")
     return value
 
 
@@ -224,7 +248,7 @@ def create_app():
 
     # ---------------------------------------------------------------- 共用执行器
     def _launch_run(run_mode, has_unified_fields, all_units, unit_list,
-                    section_map, param, accuracy, parallel_workers):
+                    section_map, param, accuracy, parallel_workers, total=None):
         """登记并启动一次刷目录任务。返回 (ok, error)。供按钮与定时器共用。"""
         with state.lock:
             if state.worker_busy() or state.fetching:
@@ -238,7 +262,8 @@ def create_app():
                     if run_mode == "combined" or has_unified_fields:
                         result = state.task.run(
                             0 if all_units else unit_list, param, section_map,
-                            accuracy=accuracy, parallel_workers=parallel_workers)
+                            accuracy=accuracy, parallel_workers=parallel_workers,
+                            total=total)
                     else:
                         result = state.task.run(
                             0 if all_units else unit_list, param, section_map)
@@ -257,7 +282,8 @@ def create_app():
             state.worker.start()      # 必须在锁内启动:忙检查与线程登记要原子,
         return True, ""               # 否则并发请求可同时通过忙检、各起一个线程
 
-    def _launch_task_run(taskid, picked, duration, accuracy, parallel_workers):
+    def _launch_task_run(taskid, picked, duration, accuracy, parallel_workers,
+                         total=None):
         """登记并启动一次刷任务任务。"""
         with state.lock:
             if state.worker_busy() or state.fetching:
@@ -271,7 +297,8 @@ def create_app():
                     result = state.task.run_task(
                         taskid,
                         duration if duration is not None else welearn_study.DEFAULT_STUDY_SECONDS,
-                        accuracy, picked, parallel_workers=parallel_workers)
+                        accuracy, picked, parallel_workers=parallel_workers,
+                        total=total)
                 except Exception as e:
                     msg = repr(e)
                     state._set(False, "待命")
@@ -580,7 +607,9 @@ def create_app():
                 return False
             try:
                 duration = _validate_duration(
-                    _parse_optional_numeric(snap.get("duration")))
+                    _parse_optional_duration(snap.get("duration")))
+                total = _validate_total(
+                    _parse_optional_duration(snap.get("total")))
                 accuracy = _validate_accuracy(
                     _parse_optional_numeric(snap.get("accuracy")))
                 workers = int(snap.get("parallel_workers", 1) or 1)
@@ -588,8 +617,9 @@ def create_app():
                     raise ValueError("并发数越界")
             except (TypeError, ValueError) as exc:
                 state.log(f"[定时] 快照参数无效({exc}),用默认值")
-                duration, accuracy, workers = None, None, 1
-            ok, err = _launch_task_run(taskid, picked, duration, accuracy, workers)
+                duration, total, accuracy, workers = None, None, None, 1
+            ok, err = _launch_task_run(taskid, picked, duration, accuracy, workers,
+                                       total=total)
             if not ok:
                 state.log(f"[定时] 启动被拒绝:{err}")
             else:
@@ -609,7 +639,9 @@ def create_app():
             return False
         try:
             duration = _validate_duration(
-                _parse_optional_numeric(snap.get("duration")))
+                _parse_optional_duration(snap.get("duration")))
+            total = _validate_total(
+                _parse_optional_duration(snap.get("total")))
             accuracy = _validate_accuracy(
                 _parse_optional_numeric(snap.get("accuracy")))
             workers = int(snap.get("parallel_workers", 1) or 1)
@@ -617,9 +649,9 @@ def create_app():
                 raise ValueError("并发数越界")
         except (TypeError, ValueError) as exc:
             state.log(f"[定时] 快照参数无效({exc}),用默认值")
-            duration, accuracy, workers = None, None, 1
+            duration, total, accuracy, workers = None, None, None, 1
         ok, err = _launch_run("combined", True, all_units, unit_list, section_map,
-                              duration, accuracy, workers)
+                              duration, accuracy, workers, total=total)
         if not ok:
             state.log(f"[定时] 启动被拒绝:{err}")
         return ok
@@ -890,7 +922,11 @@ def create_app():
                 return jsonify(ok=False, error="该任务已全部完成"), 400
         try:
             duration = _validate_duration(
-                _parse_optional_numeric(payload.get("duration")))
+                _parse_optional_duration(payload.get("duration")))
+            total = _validate_total(
+                _parse_optional_duration(payload.get("total")))
+            if total is not None and duration is not None:
+                raise ValueError("总时长与单条时长只能填一个,请把另一个留空")
             accuracy = _validate_accuracy(
                 _parse_optional_numeric(payload.get("accuracy")))
             parallel_workers = int(payload.get("parallel_workers", 1))
@@ -899,15 +935,17 @@ def create_app():
         except (TypeError, ValueError) as e:
             return jsonify(
                 ok=False,
-                error=f"参数格式错误:{e}\n示例: 时长 30 / 10,30;正确率 100 / 70,100",
+                error=f"参数格式错误:{e}\n示例: 时长 0.5 / 0.5,1 或总时长 4;正确率 100 / 70,100",
             ), 400
 
         desc = (f"任务{taskid} {len(picked)}条"
-                f" 时长={duration if duration is not None else '20,40'}"
-                f" 正确率={accuracy if accuracy is not None else '保留原值'}"
+                + (f" 总时长={describe_duration(total)}(按单元与条数随机分)" if total is not None
+                   else f" 时长={describe_duration(duration) if duration is not None else '默认 20~40 秒'}")
+                + f" 正确率={accuracy if accuracy is not None else '保留原值'}"
                 f" 并发={parallel_workers}")
 
-        ok, err = _launch_task_run(taskid, picked, duration, accuracy, parallel_workers)
+        ok, err = _launch_task_run(taskid, picked, duration, accuracy,
+                                   parallel_workers, total=total)
         if not ok:
             return jsonify(ok=False, error=err), 409
         state.log(f"开始任务:{desc}")
@@ -947,12 +985,19 @@ def create_app():
                     return jsonify(ok=False,
                                    error=f"单元{uno}小节id超出范围(1~{len(known)})"), 400
         run_mode = state.mode
-        has_unified_fields = "duration" in payload or "accuracy" in payload
+        has_unified_fields = ("duration" in payload or "accuracy" in payload
+                              or "total" in payload)
+        total = None
         try:
             if run_mode == "combined" or has_unified_fields:
-                duration = _validate_duration(_parse_optional_numeric(
-                    payload.get("duration", payload.get("param"))
+                duration = _validate_duration(_parse_optional_duration(
+                    payload.get("duration")
                 ))
+                total = _validate_total(_parse_optional_duration(
+                    payload.get("total")
+                ))
+                if total is not None and duration is not None:
+                    raise ValueError("总时长与单条时长只能填一个,请把另一个留空")
                 accuracy = _validate_accuracy(
                     _parse_optional_numeric(payload.get("accuracy")))
                 param = duration
@@ -962,6 +1007,7 @@ def create_app():
                         f"并发小节数必须在 1~{MAX_PARALLEL_WORKERS} 之间"
                     )
             else:
+                # 旧字段 param(秒):老接口/老调用方兼容用,新界面一律走 duration
                 param = _validate_duration(welearn_common.parse_numeric_param(
                     str(payload.get("param", ""))
                 ))
@@ -970,7 +1016,7 @@ def create_app():
         except (TypeError, ValueError) as e:
             return jsonify(
                 ok=False,
-                error=f"参数格式错误:{e}\n示例: 时长 30 / 10,30;正确率 100 / 70,100",
+                error=f"参数格式错误:{e}\n示例: 时长 0.5 / 0.5,1 或总时长 4;正确率 100 / 70,100",
             ), 400
         desc = "全部单元" if all_units else "单元" + ",".join(str(u) for u in unit_list)
         if section_map:
@@ -978,13 +1024,15 @@ def create_app():
                 f"{u}:[{'/'.join(str(s) for s in secs)}]" for u, secs in section_map.items())
         if run_mode == "combined" or has_unified_fields:
             desc += (
-                f" 时长={param if param is not None else '20,40'}"
-                f" 正确率={accuracy if accuracy is not None else '保留原值'}"
+                (f" 总时长={describe_duration(total)}(按单元与条数随机分)" if total is not None
+                 else f" 时长={describe_duration(param) if param is not None else '默认 20~40 秒'}")
+                + f" 正确率={accuracy if accuracy is not None else '保留原值'}"
                 f" 并发={parallel_workers}"
             )
 
         ok, err = _launch_run(run_mode, has_unified_fields, all_units, unit_list,
-                              section_map, param, accuracy, parallel_workers)
+                              section_map, param, accuracy, parallel_workers,
+                              total=total)
         if not ok:
             return jsonify(ok=False, error=err), 409
         state.log(f"开始任务:{desc} 参数={param}")
@@ -1361,18 +1409,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="prow" data-kind="dur">
           <span class="pk">时长</span>
           <div class="seg">
-            <button type="button" data-mode="fixed">固定</button>
-            <button type="button" data-mode="range" class="on">随机</button>
+            <button type="button" data-mode="fixed" class="on">固定</button>
+            <button type="button" data-mode="range">随机</button>
+            <button type="button" data-mode="total">总量</button>
           </div>
-          <span class="pv" data-fixed-row hidden>
-            <input type="number" min="1" step="1" data-f="fixed" value="30"><span class="u">秒</span>
+          <span class="pv" data-fixed-row>
+            <input type="number" min="0.02" step="0.5" data-f="fixed" value="0.5"><span class="u">小时</span>
           </span>
-          <span class="pv" data-range-row>
-            <input type="number" min="1" step="1" data-f="lo" value="20"><span class="u">秒</span>
+          <span class="pv" data-range-row hidden>
+            <input type="number" min="0.02" step="0.5" data-f="lo" value="0.5"><span class="u">小时</span>
             <span class="tilde">~</span>
-            <input type="number" min="1" step="1" data-f="hi" value="40"><span class="u">秒</span>
+            <input type="number" min="0.02" step="0.5" data-f="hi" value="1"><span class="u">小时</span>
           </span>
-          <input type="hidden" id="duration" value="20,40">
+          <span class="pv" data-total-row hidden>
+            <span class="u">共</span><input type="number" min="0.5" step="0.5" max="48" data-f="total" value="4"><span class="u">小时,按单元与条数随机分</span>
+          </span>
+          <input type="hidden" id="duration" value="0.5">
+          <input type="hidden" id="total" value="">
         </div>
 
         <div class="prow" data-kind="acc">
@@ -1740,6 +1793,7 @@ function saveParams() {
     localStorage.setItem(PARAM_KEY, JSON.stringify({
       durMode: durMode, accMode: accMode,
       durFixed: field('dur', 'fixed'), durLo: field('dur', 'lo'), durHi: field('dur', 'hi'),
+      durTotal: field('dur', 'total'),
       accFixed: field('acc', 'fixed'), accLo: field('acc', 'lo'), accHi: field('acc', 'hi'),
       workers: $('workers').value
     }));
@@ -1752,19 +1806,28 @@ function restoreParams() {
   if (p.accMode) accMode = p.accMode;
   // 校验后再写:localStorage 可能是旧版本/脏数据(单位错、范围越界),
   // 直接灌进输入框会让界面显示与真正提交的参数不一致。
-  // 上限与后端 MAX_STUDY_SECONDS(1800)保持一致,否则脏值仍能溜进来。
+  // 上限与后端 MAX_STUDY_SECONDS(8 小时)保持一致,否则脏值仍能溜进来。
   var okNum = function (v, lo, hi) {
     var n = Number(v);
     return isFinite(n) && n >= lo && n <= hi ? String(Math.round(n)) : null;
+  };
+  var okHours = function (v) {
+    var n = Number(v);
+    return isFinite(n) && n > 0 && n <= 8 ? String(Math.round(n * 100) / 100) : null;
+  };
+  var okTotal = function (v) {
+    var n = Number(v);
+    return isFinite(n) && n > 0 && n <= 48 ? String(Math.round(n * 100) / 100) : null;
   };
   var setv = function (kind, name, val) {
     if (val === null || val === undefined) return;
     var el = rowOf(kind).querySelector('[data-f="' + name + '"]');
     if (el) el.value = val;
   };
-  setv('dur', 'fixed', okNum(p.durFixed, 1, 1800));
-  setv('dur', 'lo', okNum(p.durLo, 1, 1800));
-  setv('dur', 'hi', okNum(p.durHi, 1, 1800));
+  setv('dur', 'fixed', okHours(p.durFixed));
+  setv('dur', 'lo', okHours(p.durLo));
+  setv('dur', 'hi', okHours(p.durHi));
+  setv('dur', 'total', okTotal(p.durTotal));
   setv('acc', 'fixed', okNum(p.accFixed, 0, 100));
   setv('acc', 'lo', okNum(p.accLo, 0, 100));
   setv('acc', 'hi', okNum(p.accHi, 0, 100));
@@ -1843,7 +1906,10 @@ function updatePanelSums() {
   else set('tasks', '未选择');
 
   var accText = $('accuracy').value.trim();
-  set('params', ($('duration').value.trim() || '20,40').replace(',', '~') + ' 秒'
+  var totText = $('total').value.trim();
+  set('params', (totText
+      ? '共 ' + totText + ' 小时,按单元与条数随机分'
+      : ($('duration').value.trim() || '0.5').replace(',', '~') + ' 小时')
     + (accText
         ? ' / ' + (accMode === 'range' ? '随机 ' + accText.replace(',', '~') + '%' : accText + '%')
         : ' / 保留正确率'));
@@ -2248,7 +2314,7 @@ function closeEffortModal() {
 
 
 /* ---------------- 参数行:固定 / 随机,时长与正确率同一套 ---------------- */
-var durMode = 'range';
+var durMode = 'fixed';
 var accMode = 'keep';
 
 function rowOf(kind) {
@@ -2261,26 +2327,44 @@ function field(kind, name) {
 }
 
 /* 固定与随机各存一份值,切换模式只改显示,不互相覆盖 */
-var DUR_MAX = 1800;   // 与后端 MAX_STUDY_SECONDS 一致
+var DUR_MAX = 8;         // 小时,与后端 MAX_STUDY_SECONDS(8 小时)一致
+var TOT_MAX = 48;        // 小时,与后端 MAX_TOTAL_SECONDS(48 小时)一致
+var DUR_MIN = 1 / 3600;  // 下限就是 1 秒
+
+/* 小时数保留两位小数再回填:0.5 / 1.25 这种不能被取整成 0 或 1 */
+function trimHours(n) {
+  return String(Math.round(n * 100) / 100);
+}
 
 function readDuration() {
-  if (durMode === 'fixed') {
-    var f = Math.round(Number(field('dur', 'fixed')));
-    if (!isFinite(f) || f < 1 || f > DUR_MAX) {
-      return { value: '', ok: false, msg: '时长要在 1~' + DUR_MAX + ' 秒之间' };
+  if (durMode === 'total') {
+    var t = Number(field('dur', 'total'));
+    if (!isFinite(t) || t < DUR_MIN || t > TOT_MAX) {
+      return { value: '', total: '', ok: false,
+               msg: '总时长要在 0~' + TOT_MAX + ' 小时之间' };
     }
-    return { value: String(f), ok: true };
+    return { value: '', total: trimHours(t), ok: true,
+             msg: '整批共 ' + trimHours(t) + ' 小时,按单元与条数随机分配' };
   }
-  var lo = Math.round(Number(field('dur', 'lo')));
-  var hi = Math.round(Number(field('dur', 'hi')));
-  if (!isFinite(lo) || !isFinite(hi) || lo < 1 || hi < 1) {
-    return { value: '', ok: false, msg: '秒数要大于 0' };
+  if (durMode === 'fixed') {
+    var f = Number(field('dur', 'fixed'));
+    if (!isFinite(f) || f < DUR_MIN || f > DUR_MAX) {
+      return { value: '', total: '', ok: false, msg: '时长要在 0~' + DUR_MAX + ' 小时之间' };
+    }
+    return { value: trimHours(f), total: '', ok: true,
+             msg: '每节固定学 ' + trimHours(f) + ' 小时' };
+  }
+  var lo = Number(field('dur', 'lo'));
+  var hi = Number(field('dur', 'hi'));
+  if (!isFinite(lo) || !isFinite(hi) || lo < DUR_MIN || hi < DUR_MIN) {
+    return { value: '', total: '', ok: false, msg: '小时数要大于 0' };
   }
   if (hi > DUR_MAX) {
-    return { value: '', ok: false, msg: '时长不能超过 ' + DUR_MAX + ' 秒' };
+    return { value: '', total: '', ok: false, msg: '时长不能超过 ' + DUR_MAX + ' 小时' };
   }
-  if (lo > hi) return { value: '', ok: false, msg: '左边应不大于右边' };
-  return { value: lo + ',' + hi, ok: true };
+  if (lo > hi) return { value: '', total: '', ok: false, msg: '左边应不大于右边' };
+  return { value: trimHours(lo) + ',' + trimHours(hi), total: '', ok: true,
+           msg: '每节独立随机 ' + trimHours(lo) + '~' + trimHours(hi) + ' 小时' };
 }
 
 function readAccuracy() {
@@ -2305,6 +2389,7 @@ function refreshParams() {
   var dRow = rowOf('dur');
   dRow.querySelector('[data-fixed-row]').hidden = durMode !== 'fixed';
   dRow.querySelector('[data-range-row]').hidden = durMode !== 'range';
+  dRow.querySelector('[data-total-row]').hidden = durMode !== 'total';
 
   var aRow = rowOf('acc');
   aRow.querySelector('[data-fixed-row]').hidden = accMode !== 'fixed';
@@ -2312,6 +2397,7 @@ function refreshParams() {
 
   var dur = readDuration(), acc = readAccuracy();
   $('duration').value = dur.value;
+  $('total').value = dur.total;
   $('accuracy').value = acc.value;
 
   var note = $('accNote');
@@ -2351,6 +2437,7 @@ function currentSnapshot() {
     sections: sel.allUnits ? null : sel.sections,
     taskid: $('taskSel').value || '',
     duration: $('duration').value,
+    total: $('total').value,
     accuracy: $('accuracy').value,
     parallel_workers: Number($('workers').value || 1)
   };
@@ -2487,13 +2574,15 @@ $('startBtn').addEventListener('click', function () {
   var body, url;
   if (useTask) {
     body = {taskid: Number($('taskSel').value), items: taskPicked,
-            duration: $('duration').value, accuracy: $('accuracy').value,
+            duration: $('duration').value, total: $('total').value,
+            accuracy: $('accuracy').value,
             parallel_workers: Number($('workers').value || 1)};
     url = '/api/start_task';
   } else {
     body = {units: sel.allUnits ? 0 : sel.units,
             sections: sel.allUnits ? null : sel.sections,
-            duration: $('duration').value, accuracy: $('accuracy').value,
+            duration: $('duration').value, total: $('total').value,
+            accuracy: $('accuracy').value,
             parallel_workers: Number($('workers').value || 1)};
     url = '/api/start';
   }
@@ -2505,6 +2594,7 @@ $('startBtn').addEventListener('click', function () {
   if (!durNow.ok) { alert('学习时长有误:' + durNow.msg); return; }
   if (!accNow.ok) { alert('正确率有误:' + accNow.msg); return; }
   body.duration = durNow.value;
+  body.total = durNow.total;
   body.accuracy = accNow.value;
   body.parallel_workers = Number($('workers').value || 1);
   if (!(body.parallel_workers >= 1 && body.parallel_workers <= 4)) {

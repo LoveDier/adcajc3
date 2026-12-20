@@ -41,16 +41,19 @@ class FakeTask:
                  "TaskTypeName": "作业", "Status": "0", "BeginDateStr": "",
                  "EndDateStr": ""}]
 
-    def run(self, units, param, sections=None, accuracy=None, parallel_workers=1):
-        self.calls.append(("run", units, param, sections, accuracy, parallel_workers))
+    def run(self, units, param, sections=None, accuracy=None, parallel_workers=1,
+            total=None):
+        self.calls.append(("run", units, param, sections, accuracy,
+                           parallel_workers, total))
         return {"total": 2, "succeed": 2, "failed": 0, "errors": [], "skipped": 0,
                 "accuracy_submitted": accuracy is not None,
                 "way1_succeed": 2, "way1_failed": 0,
                 "way2_succeed": 2, "way2_failed": 0}
 
     def run_task(self, taskid, duration, accuracy=None, items=None,
-                 section_gap=(0, 0), parallel_workers=1):
-        self.calls.append(("run_task", taskid, duration, accuracy, items, parallel_workers))
+                 section_gap=(0, 0), parallel_workers=1, total=None):
+        self.calls.append(("run_task", taskid, duration, accuracy, items,
+                           parallel_workers, total))
         return {"total": 3, "succeed": 3, "failed": 0, "errors": [], "skipped": 1,
                 "accuracy_submitted": accuracy is not None,
                 "way1_succeed": 3, "way1_failed": 0,
@@ -147,11 +150,11 @@ def test_resolve_course_名字重复报错():
 def test_unit_模式把目标与参数传进去():
     code = welearn_cli.main(
         ["-u", "13800000000", "-p", "secret", "-l", "2", "-w", "unit",
-         "-n", "2", "-s", "2:1", "-d", "10,20", "-a", "100", "-c", "2"],
+         "-n", "2", "-s", "2:1", "-d", "0.5,1", "-a", "100", "-c", "2"],
         task_factory=FakeTask)
     assert code == 0
     assert FakeTask.instances[-1].calls[-1] == (
-        "run", [2], (10, 20), {2: [1]}, 100, 2)
+        "run", [2], (1800, 3600), {2: [1]}, 100, 2, None)
 
 
 def test_unit_模式默认刷全部单元():
@@ -166,7 +169,7 @@ def test_task_模式按任务id过滤():
                              "-t", "12345"], task_factory=FakeTask)
     assert code == 0
     calls = FakeTask.instances[-1].calls
-    assert calls == [("run_task", "12345", (20, 40), None, None, 1)]
+    assert calls == [("run_task", "12345", 1800, None, None, 1, None)]
 
 
 def test_task_模式省略任务id刷全部任务():
@@ -248,13 +251,13 @@ def test_任务类型正确率并发也可来自环境变量(monkeypatch):
     monkeypatch.setenv(welearn_cli.ENV_ACCURACY, "100")
     monkeypatch.setenv(welearn_cli.ENV_WORKERS, "2")
     try:
-        code = welearn_cli.main(["-d", "20,40"], task_factory=FakeTask)
+        code = welearn_cli.main(["-d", "0.5"], task_factory=FakeTask)
     finally:
         monkeypatch.undo()
     assert code == 0
     assert FakeTask.instances[-1].calls == [
-        ("run_task", "12345", (20, 40), 100, None, 2),
-        ("run_task", "67890", (20, 40), 100, None, 2),
+        ("run_task", "12345", 1800, 100, None, 2, None),
+        ("run_task", "67890", 1800, 100, None, 2, None),
     ]
 
 
@@ -272,11 +275,30 @@ def test_环境变量里的任务类型同样做归一化(monkeypatch):
     assert FakeTask.instances[-1].calls[0][0] == "run_task"
 
 
+def test_总时长作为整批参数传下去():
+    """--total 4 表示整批合计 4 小时,由内核按实际条数均分。"""
+    code = welearn_cli.main(["-u", "u", "-p", "p", "-l", "1", "-w", "unit",
+                             "--total", "4"], task_factory=FakeTask)
+    assert code == 0
+    call = FakeTask.instances[-1].calls[-1]
+    assert call[0] == "run"
+    assert call[6] == 4 * 3600
+
+
+def test_总时长越界或写成区间被拦住():
+    with pytest.raises(SystemExit):
+        welearn_cli.main(["-u", "u", "-p", "p", "-l", "1", "--total", "100"],
+                         task_factory=FakeTask)
+    with pytest.raises(SystemExit):
+        welearn_cli.main(["-u", "u", "-p", "p", "-l", "1", "--total", "1,2"],
+                         task_factory=FakeTask)
+
+
 def test_task_模式忽略单元与小节参数():
     """工作流会把 -n/-s 一起传进来,task 模式下不能因此报错。"""
     code = welearn_cli.main(["-u", "u", "-p", "p", "-l", "1", "-w", "task",
                              "-n", "1", "-s", "1:1", "-t", "12345"],
                             task_factory=FakeTask)
     assert code == 0
-    assert FakeTask.instances[-1].calls == [("run_task", "12345", (20, 40), None, None, 1)]
+    assert FakeTask.instances[-1].calls == [("run_task", "12345", 1800, None, None, 1, None)]
 

@@ -42,27 +42,30 @@ class TimeTask(StudyTask):
         return self._sample_span(target_time)
 
     def run(self, units, param=None, sections=None,
-            accuracy=None, parallel_workers: int = 1) -> Dict[str, Any]:
+            accuracy=None, parallel_workers: int = 1,
+            total=None) -> Dict[str, Any]:
         """units: 0=全部单元, [n,...]=指定单元; sections: None=整单元,
         {单元编号: [小节编号]}=只刷勾选小节。
 
-        param 为每项学习时长;留空且指定 accuracy 时沿用原正确率模式的
-        20~40 秒默认学习时长。accuracy 留空则只刷时长并保留原正确率。
+        param 为每项学习时长;total 为整批总时长,给了就按单元与条数随机分配并忽略 param。
+        accuracy 留空则只刷时长并保留原正确率。
         parallel_workers 控制同时计时的小节数;网络请求仍串行提交。
         """
         duration = DEFAULT_STUDY_SECONDS if param is None else param
-        has_accuracy = accuracy is not None
-        accuracy_only = param is None and has_accuracy
+        # 时长留空(包括改用「总量」均分)时只处理未完成条目:
+        # 总时长/默认时长应该花在还没刷的条目上,不去重复刷已完成的。
+        skip_done = param is None
         result = self.run_study(
             units,
-            duration=duration,
+            duration=duration if total is None else None,
             accuracy=accuracy,
             sections=sections,
             section_gap=(self.accuracy_section_gap_seconds
-                         if accuracy_only else self.section_gap_seconds),
-            skip_completed=accuracy_only,
-            probe_all_units=accuracy_only,
+                         if accuracy is not None else self.section_gap_seconds),
+            skip_completed=skip_done,
+            probe_all_units=skip_done,
             parallel_workers=parallel_workers,
+            total=total,
         )
         return {
             "total": result["total"],
@@ -107,17 +110,18 @@ def welearn_time_run():
 
         print("\n\n")
         print(dedent('''\
-            每个练习先学习指定时长:
-            - 固定时长直接输入数字,如 30
-            - 随机时长输入英文逗号分隔的上下限,如 10,30
-            - 直接回车沿用原正确率模式的默认时长 20,40
+            每个练习先学习指定时长(单位:小时):
+            - 固定时长直接输入数字,如 0.5 / 1 / 1.5
+            - 随机时长输入英文逗号分隔的上下限,如 0.5,1
+            - 想精确到分/秒就带单位写,如 30m / 90s
+            - 直接回车沿用原正确率模式的默认时长 20,40 秒
         '''))
         print("\n\n")
 
-        input_ = input("请输入每项学习时长: ").strip()
+        input_ = input("请输入每项学习时长(小时): ").strip()
         try:
             target_time = (
-                welearn_common.parse_numeric_param(input_) if input_ else None
+                welearn_common.parse_duration_param(input_) if input_ else None
             )
         except ValueError:
             print("格式异常")
