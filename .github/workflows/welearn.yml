@@ -1,9 +1,6 @@
 name: Welearn 自动刷课
 run-name: Welearn 自动刷课
 
-# 敏感项(账号、密码、课程 cid、任务类型、正确率、并发条目数)全部来自仓库 Secrets,
-# 既不写进代码,也不出现在命令行参数与 Run workflow 表单里。
-# 表单里只留非敏感的运行参数(单元范围 / 小节 / 任务 id / 时长 / 只读排障)。
 on:
   workflow_dispatch:
     inputs:
@@ -30,7 +27,7 @@ on:
   # schedule:
   #   - cron: "0 23 * * *"     # UTC 23:00 = 北京时间 07:00,按需修改
 
-# 同一条流水线同时只跑一个,避免并发提交把风控拉满
+
 concurrency:
   group: welearn-helper
   cancel-in-progress: false
@@ -45,7 +42,6 @@ jobs:
     timeout-minutes: 350          # GitHub 单 job 上限 360 分钟,留点余量
 
     env:
-      # ---- 六个敏感项:全部走 Secrets,由 CLI 自己从环境变量读 ----
       WELEARN_USER: ${{ secrets.WELEARN_USER }}
       WELEARN_PASSWORD: ${{ secrets.WELEARN_PASSWORD }}
       WELEARN_COURSE: ${{ secrets.WELEARN_COURSE }}
