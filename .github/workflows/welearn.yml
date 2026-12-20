@@ -1,0 +1,148 @@
+name: Welearn 自动刷课
+
+# 敏感项(账号、密码、课程 cid、任务类型、正确率、并发条目数)全部来自仓库 Secrets,
+# 既不写进代码,也不出现在命令行参数与 Run workflow 表单里。
+# 表单里只留非敏感的运行参数(单元范围 / 小节 / 任务 id / 时长 / 只读排障)。
+on:
+  workflow_dispatch:
+    inputs:
+      unit:
+        description: "unit 模式 - 单元:0=全部,或 1 / 1,2 / 1-3"
+        type: string
+        default: "0"
+      section:
+        description: "unit 模式 - 小节:如 2:1,3;3:1;留空=整个单元"
+        type: string
+        default: ""
+      task:
+        description: "task 模式 - 任务id:如 12345 或 12345,67890;留空=全部任务"
+        type: string
+        default: ""
+      duration:
+        description: "每节学习秒数:30 或 20,40"
+        type: string
+        default: "20,40"
+      list_only:
+        description: "只读取清单不提交(排障用)"
+        type: boolean
+        default: false
+  # schedule:
+  #   - cron: "0 23 * * *"     # UTC 23:00 = 北京时间 07:00,按需修改
+
+# 同一条流水线同时只跑一个,避免并发提交把风控拉满
+concurrency:
+  group: welearn-helper
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: 刷课
+    runs-on: ubuntu-latest
+    timeout-minutes: 350          # GitHub 单 job 上限 360 分钟,留点余量
+
+    env:
+      # ---- 六个敏感项:全部走 Secrets,由 CLI 自己从环境变量读 ----
+      WELEARN_USER: ${{ secrets.WELEARN_USER }}
+      WELEARN_PASSWORD: ${{ secrets.WELEARN_PASSWORD }}
+      WELEARN_COURSE: ${{ secrets.WELEARN_COURSE }}
+      WELEARN_WORK: ${{ secrets.WELEARN_WORK }}              # unit / task
+      WELEARN_ACCURACY: ${{ secrets.WELEARN_ACCURACY }}      # 100 / 70,100 / 留空
+      WELEARN_WORKERS: ${{ secrets.WELEARN_WORKERS }}        # 1~4
+      PYTHONUNBUFFERED: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查 Secrets
+        shell: bash
+        run: |
+          missing=""
+          if [ -z "${WELEARN_USER:-}" ];     then missing="$missing WELEARN_USER"; fi
+          if [ -z "${WELEARN_PASSWORD:-}" ]; then missing="$missing WELEARN_PASSWORD"; fi
+          if [ -z "${WELEARN_COURSE:-}" ];   then missing="$missing WELEARN_COURSE"; fi
+          if [ -n "$missing" ]; then
+            echo "::error::仓库 Secrets 缺少:$missing 。请到 Settings → Secrets and variables → Actions 添加后再运行。"
+            exit 1
+          fi
+          # 任务类型/正确率/并发允许留空,留空时由 CLI 用默认值(unit / 保留原正确率 / 1)
+          echo "Secrets 已就绪:任务类型=${WELEARN_WORK:-unit(默认)} 正确率=${WELEARN_ACCURACY:-保留原值} 并发=${WELEARN_WORKERS:-1}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirement.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirement.txt
+
+      - name: 运行任务
+        shell: bash
+        env:
+          UNIT: ${{ inputs.unit }}
+          SECTION: ${{ inputs.section }}
+          TASK: ${{ inputs.task }}
+          DURATION: ${{ inputs.duration }}
+          LIST_ONLY: ${{ inputs.list_only }}
+        run: |
+          set -o pipefail
+          set -u
+
+          # 账号/密码/课程/任务类型/正确率/并发都不在这里拼:CLI 直接读 WELEARN_* 环境变量
+          duration="${DURATION:-20,40}"
+          args=(-d "$duration")
+
+          if [ -n "${UNIT:-}" ]; then args+=(-n "$UNIT"); fi
+
+          if [ -n "${SECTION:-}" ]; then
+            IFS=';' read -r -a parts <<< "$SECTION"
+            for part in "${parts[@]}"; do
+              if [ -n "$part" ]; then args+=(-s "$part"); fi
+            done
+          fi
+
+          if [ -n "${TASK:-}" ]; then
+            IFS=',; ' read -r -a ids <<< "$TASK"
+            for tid in "${ids[@]}"; do
+              if [ -n "$tid" ]; then args+=(-t "$tid"); fi
+            done
+          fi
+
+          if [ "${LIST_ONLY:-false}" = "true" ]; then args+=(--list); fi
+
+          echo "::group::启动参数(敏感项来自 Secrets,不在此显示)"
+          echo "python -u main.py ${args[*]}"
+          echo "::endgroup::"
+
+          python -u main.py "${args[@]}" 2>&1 | tee run.log
+
+      - name: 结果摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Welearn 任务结果"
+            echo ""
+            if [ -f run.log ]; then
+              echo '```'
+              tail -n 40 run.log
+              echo '```'
+            else
+              echo "没有生成日志(可能依赖安装阶段就失败了)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 保存完整日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: welearn-log-${{ github.run_number }}
+          path: run.log
+          if-no-files-found: warn
+          retention-days: 7
